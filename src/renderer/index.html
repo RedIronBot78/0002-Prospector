@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <!--
+      Content Security Policy. MapLibre is bundled locally (vendor/) so we can
+      stay strict. blob: is required for MapLibre's web workers; ptiles: is our
+      local tile protocol; https: covers the optional live-tile fallback.
+    -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none';
+               script-src 'self';
+               style-src 'self' 'unsafe-inline';
+               img-src 'self' data: blob: ptiles: https:;
+               worker-src 'self' blob:;
+               child-src blob:;
+               connect-src 'self' ptiles: https: data: blob:;
+               font-src 'self';
+               base-uri 'none';
+               form-action 'none';"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ProspectorMap</title>
+    <link rel="stylesheet" href="vendor/maplibre-gl.css" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <!-- The map is always the visual hero; dark floor underneath at all times -->
+    <div id="map" aria-label="Terrain map"></div>
+    <div id="crosshair" aria-hidden="true"></div>
+
+    <!-- ===================== TOP BAR ===================== -->
+    <header id="topbar">
+      <div class="brand">
+        <span class="brand-mark">◆</span><span class="brand-name">Prospector<span class="brand-accent">Map</span></span>
+      </div>
+
+      <div class="search-wrap">
+        <input
+          id="search-input"
+          type="text"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="Search place, or type  lat, lng  (e.g. 34.5, -111.9)"
+        />
+        <div id="search-results" class="dropdown hidden"></div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="btn-download" class="btn">⬇ Download</button>
+        <button id="btn-layers" class="btn">▤ Layers</button>
+        <button id="btn-help" class="btn btn-icon" title="Keyboard shortcuts (?)">?</button>
+      </div>
+    </header>
+
+    <!-- ===================== LAYER PANEL ===================== -->
+    <aside id="layer-panel" class="panel hidden">
+      <div class="panel-head">
+        <h2>Layers</h2>
+        <button class="panel-close" data-close="layer-panel">✕</button>
+      </div>
+
+      <div class="panel-body">
+        <section class="layer-group">
+          <h3>Active Terrain Layers</h3>
+          <div id="terrain-layers"><!-- built at runtime from provider config --></div>
+
+          <label class="toggle-row sub">
+            <span class="toggle-label">Online fallback tiles
+              <span class="hint">show live tiles where nothing is cached</span>
+            </span>
+            <input type="checkbox" id="toggle-online-fallback" />
+          </label>
+        </section>
+
+        <section class="layer-group">
+          <h3>Future Layers <span class="hint">extension points</span></h3>
+          <div id="future-layers"><!-- scaffolded, disabled --></div>
+        </section>
+      </div>
+    </aside>
+
+    <!-- ===================== DOWNLOAD MODAL ===================== -->
+    <div id="download-overlay" class="overlay hidden">
+      <div class="modal" role="dialog" aria-modal="true" aria-label="Download offline maps">
+        <div class="panel-head">
+          <h2>Download Offline Maps</h2>
+          <button class="panel-close" data-close="download-overlay">✕</button>
+        </div>
+
+        <div class="modal-body">
+          <!-- choose layer -->
+          <div class="field">
+            <label class="field-label">Map layer</label>
+            <select id="dl-layer" class="select"></select>
+          </div>
+
+          <!-- choose extent -->
+          <div class="field">
+            <label class="field-label">Area to download</label>
+            <div class="seg" id="dl-extent">
+              <button class="seg-btn active" data-extent="region">Region preset</button>
+              <button class="seg-btn" data-extent="draw">Draw on map</button>
+              <button class="seg-btn" data-extent="viewport">Current view</button>
+            </div>
+            <select id="dl-region" class="select" style="margin-top:8px"></select>
+            <div id="dl-draw-hint" class="inline-hint hidden">
+              Draw mode: close this dialog, drag a rectangle on the map, then choose Download.
+            </div>
+            <div id="dl-extent-readout" class="extent-readout"></div>
+          </div>
+
+          <!-- zoom range -->
+          <div class="field">
+            <label class="field-label">Detail (zoom range)
+              <span id="dl-zoom-readout" class="mono"></span>
+            </label>
+            <div class="zoom-row">
+              <span class="mono small">min</span>
+              <input type="range" id="dl-minzoom" min="5" max="16" value="5" />
+              <span class="mono small">max</span>
+              <input type="range" id="dl-maxzoom" min="5" max="16" value="12" />
+            </div>
+          </div>
+
+          <!-- estimate -->
+          <div id="dl-estimate" class="estimate-box">
+            <div class="est-line"><span>Estimated tiles</span><span id="est-tiles" class="mono">—</span></div>
+            <div class="est-line"><span>Estimated size</span><span id="est-size" class="mono">—</span></div>
+            <div class="est-line muted"><span>Already cached</span><span id="est-cached" class="mono">—</span></div>
+            <div id="est-warning" class="est-warning hidden"></div>
+          </div>
+
+          <!-- active job progress -->
+          <div id="dl-progress" class="progress-box hidden">
+            <div class="progress-bar"><div id="progress-fill" class="progress-fill"></div></div>
+            <div class="progress-stats">
+              <span id="prog-count" class="mono">0 / 0</span>
+              <span id="prog-rate" class="mono">—</span>
+              <span id="prog-eta" class="mono">ETA —</span>
+            </div>
+            <div class="progress-stats">
+              <span id="prog-bytes" class="mono muted">0 MB</span>
+              <span id="prog-failed" class="mono muted">0 failed</span>
+            </div>
+          </div>
+
+          <!-- cached layers summary -->
+          <div class="field">
+            <label class="field-label">Cached on this computer</label>
+            <div id="cache-list" class="cache-list"></div>
+          </div>
+        </div>
+
+        <div class="modal-foot">
+          <div id="dl-idle-actions">
+            <button id="btn-start-download" class="btn btn-primary">Start Download</button>
+          </div>
+          <div id="dl-active-actions" class="hidden">
+            <button id="btn-pause" class="btn">Pause</button>
+            <button id="btn-resume" class="btn hidden">Resume</button>
+            <button id="btn-cancel" class="btn btn-danger">Cancel</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===================== SAVE REGION PROMPT ===================== -->
+    <div id="save-region-overlay" class="overlay hidden">
+      <div class="modal modal-sm" role="dialog" aria-modal="true">
+        <div class="panel-head"><h2>Save Area as Region</h2>
+          <button class="panel-close" data-close="save-region-overlay">✕</button>
+        </div>
+        <div class="modal-body">
+          <div class="field">
+            <label class="field-label">Region name</label>
+            <input type="text" id="save-region-name" class="text-input" placeholder="e.g. Bradshaw Mountains" />
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button id="btn-save-region" class="btn btn-primary">Save</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===================== FIRST-RUN CARD ===================== -->
+    <div id="first-run" class="overlay soft hidden">
+      <div class="first-card">
+        <div class="first-mark">◆</div>
+        <h1>Welcome to ProspectorMap</h1>
+        <p>
+          ProspectorMap works best <strong>offline</strong>. Download a map area
+          once and it renders instantly in the field with no signal. Arizona is
+          ready as a starter region — draw your own area anywhere on the map.
+        </p>
+        <button id="first-run-download" class="btn btn-primary">Download an area to begin</button>
+        <button id="first-run-dismiss" class="btn btn-ghost">Explore online first</button>
+      </div>
+    </div>
+
+    <!-- ===================== KEYBOARD HELP ===================== -->
+    <div id="help-overlay" class="overlay hidden">
+      <div class="modal modal-sm" role="dialog" aria-modal="true">
+        <div class="panel-head"><h2>Keyboard Shortcuts</h2>
+          <button class="panel-close" data-close="help-overlay">✕</button>
+        </div>
+        <div class="modal-body">
+          <div id="help-list" class="help-list"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===================== STATUS BAR ===================== -->
+    <footer id="statusbar">
+      <span class="stat"><label>LAT</label> <span id="stat-lat" class="mono">--</span></span>
+      <span class="stat"><label>LNG</label> <span id="stat-lng" class="mono">--</span></span>
+      <span class="stat"><label>ELEV</label> <span id="stat-elev" class="mono">--</span></span>
+      <span class="stat"><label>ZOOM</label> <span id="stat-zoom" class="mono">--</span></span>
+      <span class="stat"><label>BRG</label> <span id="stat-bearing" class="mono">0°</span></span>
+      <span class="stat"><label>PITCH</label> <span id="stat-pitch" class="mono">0°</span></span>
+      <span class="stat mode"><label>MODE</label> <span id="stat-mode" class="mono">hillshade</span></span>
+      <span id="stat-toast" class="toast"></span>
+    </footer>
+
+    <!-- MapLibre (bundled locally, never CDN) -->
+    <script src="vendor/maplibre-gl.js"></script>
+    <!-- App scripts, loaded in dependency order (plain classic scripts) -->
+    <script src="js/constants.js"></script>
+    <script src="js/map.js"></script>
+    <script src="js/layers.js"></script>
+    <script src="js/search.js"></script>
+    <script src="js/draw.js"></script>
+    <script src="js/download.js"></script>
+    <script src="js/status.js"></script>
+    <script src="js/app.js"></script>
+  </body>
+</html>

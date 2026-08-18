@@ -1,0 +1,73 @@
+{
+  "name": "prospectormap",
+  "productName": "ProspectorMap",
+  "version": "1.0.0",
+  "description": "Offline-capable terrain mapping platform for field prospecting and geological work.",
+  "author": {
+    "name": "ProspectorMap",
+    "email": "support@prospectormap.app"
+  },
+  "license": "MIT",
+  "main": "src/main/main.js",
+  "scripts": {
+    "postinstall": "node scripts/copy-vendor.js && node scripts/make-icon.js",
+    "vendor": "node scripts/copy-vendor.js",
+    "icon": "node scripts/make-icon.js",
+    "rebuild": "electron-rebuild -f -w better-sqlite3",
+    "test": "node test/tile-coords.test.js",
+    "start": "npm run vendor && electron .",
+    "dist": "npm run vendor && npm run icon && electron-builder --win nsis",
+    "build": "npm run dist"
+  },
+  "dependencies": {
+    "better-sqlite3": "^12.11.1"
+  },
+  "devDependencies": {
+    "@electron/rebuild": "^4.0.4",
+    "electron": "^42.5.0",
+    "electron-builder": "^26.15.3",
+    "maplibre-gl": "^5.24.0"
+  },
+  "build": {
+    "appId": "com.prospectormap.app",
+    "productName": "ProspectorMap",
+    "copyright": "Copyright © 2026 ProspectorMap",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**/*",
+      "package.json",
+      "!**/*.{md,map}",
+      "!**/test/**",
+      "!**/scripts/**"
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "**/node_modules/better-sqlite3/**"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico",
+      "artifactName": "${productName}-Setup-${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "allowElevation": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "ProspectorMap",
+      "deleteAppDataOnUninstall": false
+    }
+  }
+}
