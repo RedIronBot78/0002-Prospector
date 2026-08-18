@@ -8,17 +8,21 @@ window.PM = window.PM || {};
 
 /* -----------------------------------------------------------------------------
  * LAYER IDs & Z-ORDER — the single source of truth for layer stacking.
- * MapLibre draws layers in insertion order (later = on top). We add them in the
- * ORDER array order at startup so terrain, future overlays, and user features
+ * MapLibre draws layers in insertion order (later = on top). map.js adds them
+ * in this order at startup so terrain, future overlays, and user features
  * always stack predictably:
  *
- *   background  (bottom)
- *   remote-*    online fallback rasters (lowest priority)
- *   local-*     cached rasters from ptiles://  (the offline norm)
- *   --- EXTENSION POINT: vector overlays go here, above terrain ---
+ *   background     (bottom)
+ *   remote/local imagery   reference: satellite (cached local above live)
+ *   remote/local topo      reference: USGS topo
+ *   preview-relief         ONLINE-ONLY pre-rendered shaded relief; carries
+ *                          browsing where no local terrain exists yet
+ *   terrain-hillshade      GPU hillshade computed from the LOCAL raster-dem
+ *                          (the downloaded elevation data)
+ *   --- EXTENSION POINT: vector overlays insert here, above terrain ---
  *   geology, hydrology, land-status, mining-claims, grid-search
- *   waypoints   user features (near top)
- *   draw-area   selection rectangle (always top)
+ *   waypoints      user features (near top)
+ *   draw-area      selection rectangle (always top)
  * --------------------------------------------------------------------------- */
 PM.LAYERS = {
   BACKGROUND: 'bg',
@@ -27,8 +31,8 @@ PM.LAYERS = {
   LOCAL_IMAGERY: 'local-imagery',
   REMOTE_TOPO: 'remote-topo',
   LOCAL_TOPO: 'local-topo',
-  REMOTE_HILLSHADE: 'remote-hillshade',
-  LOCAL_HILLSHADE: 'local-hillshade',
+  PREVIEW_RELIEF: 'preview-relief',
+  TERRAIN_HILLSHADE: 'terrain-hillshade',
 
   // ---- EXTENSION POINT: future vector overlay layer ids (stubs) ----
   GEOLOGY: 'geology',
@@ -46,8 +50,13 @@ PM.LAYERS = {
 // that defaults beforeId to this.
 PM.VECTOR_ANCHOR = PM.LAYERS.WAYPOINTS;
 
-// Terrain layer display order (bottom -> top) and their local/remote source ids.
-PM.TERRAIN_ORDER = ['imagery', 'topo', 'hillshade'];
+// Reference-layer draw order (bottom -> top) and their cache/source ids.
+PM.REFERENCE_ORDER = ['imagery', 'topo'];
+
+// Lowest zoom the local terrain pyramid is built at (mirrors the main process
+// config.TERRAIN_DEM.minZoom). Below this, browsing rides on the online relief
+// preview, so the DEM source declares it and MapLibre asks for nothing lower.
+PM.TERRAIN_MIN_ZOOM = 8;
 
 // Future (scaffolded) layers shown disabled in the panel. Generic to ALL
 // prospecting — not gold-specific.
@@ -63,8 +72,9 @@ PM.FUTURE_LAYERS = [
 
 // Keyboard shortcuts — used for handling AND for the in-app help list.
 PM.KEYS = [
-  { combo: 'L', desc: 'Cycle terrain layer mode (hillshade → topo → imagery)' },
-  { combo: '1 / 2 / 3', desc: 'Toggle hillshade / topo / imagery' },
+  { combo: 'L', desc: 'Cycle view (terrain → topo → imagery)' },
+  { combo: '1 / 2 / 3', desc: 'Toggle terrain hillshade / topo / imagery' },
+  { combo: 'T', desc: 'Toggle 3D terrain (needs downloaded terrain)' },
   { combo: 'D', desc: 'Open the Download panel' },
   { combo: 'A', desc: 'Enter / exit draw-area mode' },
   { combo: 'P', desc: 'Toggle the Layers panel' },
@@ -108,10 +118,23 @@ PM.state = {
   regions: [],
   activeProviderId: 'usgs',
   activeRegion: null,
-  layerVisible: { hillshade: true, topo: false, imagery: false },
-  layerOpacity: { hillshade: 1, topo: 1, imagery: 1 },
-  onlineFallback: true,
-  currentMode: 'hillshade',
+
+  // Terrain views (all derived from the one local elevation dataset).
+  terrain: {
+    hillshade: true,
+    hillshadeIntensity: 0.55, // maps to MapLibre hillshade-exaggeration
+    threeD: false,
+    preview: true, // online pre-rendered relief where no local terrain exists
+  },
+
+  // Reference layers: visibility + opacity per layer id.
+  reference: {
+    topo: { on: false, opacity: 1 },
+    imagery: { on: false, opacity: 1 },
+  },
+
+  onlineFallback: true, // live reference tiles where nothing is cached
+  currentMode: 'terrain', // headline view: terrain | topo | imagery
   drawMode: false,
   lastDrawnBbox: null,
 };

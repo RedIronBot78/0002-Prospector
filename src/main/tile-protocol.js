@@ -1,8 +1,10 @@
 /*
  * tile-protocol.js — the privileged ptiles:// custom protocol.
  * =============================================================================
- * Request shape:   ptiles://<provider>-<layer>/{z}/{x}/{y}
- *   e.g.           ptiles://usgs-hillshade/8/52/99
+ * Request shapes:
+ *   ptiles://terrain-dem/{z}/{x}/{y}        locally-built raster-dem tiles
+ *   ptiles://<provider>-<layer>/{z}/{x}/{y} cached reference layers
+ *   e.g.  ptiles://usgs-topo/8/52/99
  *
  * Contract (ROBUSTNESS): this handler NEVER throws and NEVER surfaces a broken
  * tile to the map. On a cache miss, a missing file, a bad URL, or any error it
@@ -45,31 +47,56 @@ function sniffContentType(buf, fallbackFormat) {
   return CONTENT_TYPES[fallbackFormat] || 'application/octet-stream';
 }
 
+// Reference RASTER layers: a miss is "nothing to draw here" — 204 makes
+// MapLibre treat the tile as transparent and show whatever is beneath.
 function noContent() {
   return new Response(null, { status: 204 });
 }
 
-// Parse ptiles://usgs-hillshade/8/52/99  ->  { providerId, layerId, z, x, y }
-// The host is "<provider>-<layer>"; provider ids never contain '-', so we split
-// on the FIRST hyphen to keep layer ids that may contain hyphens intact.
+// raster-dem is different: MapLibre turns an empty body into a degenerate 1x1
+// DEM, which then throws "dem dimension mismatch" against every real 256px
+// neighbour during border backfill (breaking the backfill that keeps hillshade
+// seamless). A miss must be a hard error so the tile is simply marked errored.
+function notFound() {
+  return new Response(null, { status: 404 });
+}
+
+// Parse ptiles://<host>/8/52/99 -> { host, z, x, y }. For reference layers the
+// host is "<provider>-<layer>"; provider ids never contain '-', so we split on
+// the FIRST hyphen to keep layer ids that may contain hyphens intact.
 function parse(urlStr) {
   try {
     const u = new URL(urlStr);
-    const host = u.hostname; // provider-layer
-    const dash = host.indexOf('-');
-    if (dash < 0) return null;
-    const providerId = host.slice(0, dash);
-    const layerId = host.slice(dash + 1);
     const parts = u.pathname.split('/').filter(Boolean);
     if (parts.length < 3) return null;
     const z = parseInt(parts[0], 10);
     const x = parseInt(parts[1], 10);
     const y = parseInt(parts[2].replace(/\.[a-z]+$/i, ''), 10); // tolerate .png suffix
     if ([z, x, y].some((n) => Number.isNaN(n))) return null;
-    return { providerId, layerId, z, x, y };
+    return { host: u.hostname, z, x, y };
   } catch (_) {
     return null;
   }
+}
+
+// Resolve a request host to { fileName, format, isTerrain } or null.
+function resolveHost(host) {
+  if (host === config.TERRAIN_DEM.host) {
+    return {
+      fileName: config.TERRAIN_DEM.file,
+      format: config.TERRAIN_DEM.format,
+      isTerrain: true,
+    };
+  }
+  const dash = host.indexOf('-');
+  if (dash < 0) return null;
+  const layer = config.getReferenceLayer(host.slice(0, dash), host.slice(dash + 1));
+  if (!layer) return null;
+  return {
+    fileName: config.mbtilesName(host.slice(0, dash), host.slice(dash + 1)),
+    format: layer.format,
+    isTerrain: false,
+  };
 }
 
 function handle(request) {
@@ -77,17 +104,16 @@ function handle(request) {
     const parsed = parse(request.url);
     if (!parsed) return noContent();
 
-    const { providerId, layerId, z, x, y } = parsed;
-    const layer = config.getLayer(providerId, layerId);
-    if (!layer) return noContent();
+    const target = resolveHost(parsed.host);
+    if (!target) return noContent();
+    const miss = target.isTerrain ? notFound : noContent;
 
-    const fileName = config.mbtilesName(providerId, layerId);
-    if (!mbtiles.fileExists(fileName)) return noContent(); // nothing cached yet
+    if (!mbtiles.fileExists(target.fileName)) return miss(); // nothing cached yet
 
-    const data = mbtiles.readTile(fileName, z, x, y);
-    if (!data) return noContent(); // miss
+    const data = mbtiles.readTile(target.fileName, parsed.z, parsed.x, parsed.y);
+    if (!data) return miss();
 
-    const type = sniffContentType(data, layer.format);
+    const type = sniffContentType(data, target.format);
     return new Response(data, {
       status: 200,
       headers: {

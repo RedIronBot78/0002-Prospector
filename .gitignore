@@ -1,8 +1,21 @@
+# dependencies & build output
 node_modules/
 dist/
+
+# generated at install/build time (scripts/copy-vendor.js, scripts/make-icon.js)
 src/renderer/vendor/
 build/icon.ico
 build/icon.png
+
+# downloaded/derived data never belongs in the repo — it lives under the app's
+# userData directory. These patterns only guard against stray local copies.
+*.tif
+*.tiff
+*.part
+*.mbtiles
+*.mbtiles-wal
+*.mbtiles-shm
 *.log
+
 .DS_Store
 Thumbs.db

@@ -19,6 +19,8 @@ const log = require('./logger');
 const db = require('./db');
 const mbtiles = require('./mbtiles');
 const tileProtocol = require('./tile-protocol');
+const terrainManager = require('./terrain-manager');
+const terrainElevation = require('./terrain-elevation');
 const ipc = require('./ipc');
 
 let mainWindow = null;
@@ -93,27 +95,29 @@ function onReady() {
   try {
     db.init(userData);
     mbtiles.init(path.join(userData, 'tiles'));
+    terrainManager.init(userData);
   } catch (e) {
     fatal('Failed to initialize local storage', e);
     return;
   }
 
+  // One-time migration: hillshade used to be cached as pre-rendered image
+  // tiles. Terrain now comes from source elevation data, so the old cache is
+  // dead weight — reclaim the disk.
+  try {
+    for (const suffix of ['', '-wal', '-shm']) {
+      const legacy = path.join(userData, 'tiles', 'usgs-hillshade.mbtiles' + suffix);
+      if (fs.existsSync(legacy)) {
+        fs.rmSync(legacy, { force: true });
+        log.info('[migrate] removed legacy pre-rendered hillshade cache ' + legacy);
+      }
+    }
+  } catch (e) {
+    log.warn('[migrate] legacy hillshade cleanup failed', e);
+  }
+
   // Register the ptiles:// handler (after ready). Never throws to the map.
   protocol.handle(tileProtocol.SCHEME, (request) => tileProtocol.handle(request));
-
-  // Smoke-only: count online tile requests to prove the live-tile fallback
-  // actually fetches over uncached areas. No effect in normal use.
-  if (process.env.PM_SMOKE_NET) {
-    const { session } = require('electron');
-    const counts = { basemap: 0, ptiles: 0 };
-    session.defaultSession.webRequest.onCompleted((d) => {
-      if (d.url.includes('basemap.nationalmap.gov')) counts.basemap++;
-      if (d.url.startsWith('ptiles://')) counts.ptiles++;
-    });
-    app.on('before-quit', () =>
-      log.info(`[smoke-net] online basemap requests=${counts.basemap} ptiles requests=${counts.ptiles}`)
-    );
-  }
 
   // Register all IPC channels.
   ipc.register(() => mainWindow);
@@ -218,6 +222,7 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', () => {
   try {
+    terrainElevation.closeAll();
     mbtiles.closeAll();
     db.close();
   } catch (_) {

@@ -63,12 +63,17 @@
 
       <div class="panel-body">
         <section class="layer-group">
-          <h3>Active Terrain Layers</h3>
-          <div id="terrain-layers"><!-- built at runtime from provider config --></div>
+          <h3>Terrain <span class="hint">views of your downloaded elevation data</span></h3>
+          <div id="terrain-views"><!-- built at runtime --></div>
+        </section>
+
+        <section class="layer-group">
+          <h3>Reference Maps</h3>
+          <div id="reference-layers"><!-- built at runtime from provider config --></div>
 
           <label class="toggle-row sub">
             <span class="toggle-label">Online fallback tiles
-              <span class="hint">show live tiles where nothing is cached</span>
+              <span class="hint">show live reference tiles where nothing is cached</span>
             </span>
             <input type="checkbox" id="toggle-online-fallback" />
           </label>
@@ -90,77 +95,127 @@
         </div>
 
         <div class="modal-body">
-          <!-- choose layer -->
+          <!-- choose extent (shared by both acquisition paths) -->
           <div class="field">
-            <label class="field-label">Map layer</label>
-            <select id="dl-layer" class="select"></select>
-          </div>
-
-          <!-- choose extent -->
-          <div class="field">
-            <label class="field-label">Area to download</label>
+            <label class="field-label">Area</label>
             <div class="seg" id="dl-extent">
-              <button class="seg-btn active" data-extent="region">Region preset</button>
-              <button class="seg-btn" data-extent="draw">Draw on map</button>
+              <button class="seg-btn" data-extent="draw">Drawn area</button>
               <button class="seg-btn" data-extent="viewport">Current view</button>
+              <button class="seg-btn" data-extent="region">Region preset</button>
             </div>
-            <select id="dl-region" class="select" style="margin-top:8px"></select>
+            <select id="dl-region" class="select hidden" style="margin-top:8px"></select>
             <div id="dl-draw-hint" class="inline-hint hidden">
-              Draw mode: close this dialog, drag a rectangle on the map, then choose Download.
+              No area drawn yet — close this dialog (or press <b>A</b>), drag a rectangle
+              on the map, and this panel will reopen with it.
             </div>
             <div id="dl-extent-readout" class="extent-readout"></div>
           </div>
 
-          <!-- zoom range -->
-          <div class="field">
-            <label class="field-label">Detail (zoom range)
-              <span id="dl-zoom-readout" class="mono"></span>
-            </label>
-            <div class="zoom-row">
-              <span class="mono small">min</span>
-              <input type="range" id="dl-minzoom" min="5" max="16" value="5" />
-              <span class="mono small">max</span>
-              <input type="range" id="dl-maxzoom" min="5" max="16" value="12" />
+          <!-- what to download -->
+          <div class="seg" id="dl-tabs">
+            <button class="seg-btn active" data-tab="terrain">Terrain</button>
+            <button class="seg-btn" data-tab="reference">Reference maps</button>
+          </div>
+
+          <!-- ============ TERRAIN pane ============ -->
+          <div id="pane-terrain" class="dl-pane">
+            <p class="pane-blurb">
+              Downloads the <b>best available source elevation data</b> for the area
+              (lidar-derived bare-earth where USGS has it) and builds offline
+              hillshade + 3D terrain from it.
+            </p>
+
+            <button id="btn-discover" class="btn btn-primary btn-wide">Find best available terrain</button>
+
+            <div id="terrain-plan" class="plan-card hidden">
+              <div id="plan-message" class="plan-message"></div>
+              <div id="plan-badges" class="plan-badges"></div>
+              <details id="plan-advanced" class="plan-advanced">
+                <summary>Advanced: choose the data source</summary>
+                <div id="plan-alternatives"></div>
+              </details>
+              <button id="btn-acquire" class="btn btn-primary btn-wide">Download terrain</button>
+            </div>
+
+            <div id="terrain-progress" class="progress-box hidden">
+              <div id="tp-phase" class="phase-label"></div>
+              <div class="progress-bar"><div id="tp-fill" class="progress-fill"></div></div>
+              <div class="progress-stats">
+                <span id="tp-main" class="mono">—</span>
+                <span id="tp-rate" class="mono">—</span>
+                <span id="tp-eta" class="mono">ETA —</span>
+              </div>
+              <div id="tp-files" class="tp-files"></div>
+              <div class="row-actions">
+                <button id="btn-t-pause" class="btn">Pause</button>
+                <button id="btn-t-resume" class="btn hidden">Resume</button>
+                <button id="btn-t-cancel" class="btn btn-danger">Cancel</button>
+              </div>
+            </div>
+
+            <div class="field" style="margin-top:14px">
+              <label class="field-label">Terrain on this computer</label>
+              <div id="terrain-holdings" class="cache-list"></div>
             </div>
           </div>
 
-          <!-- estimate -->
-          <div id="dl-estimate" class="estimate-box">
-            <div class="est-line"><span>Estimated tiles</span><span id="est-tiles" class="mono">—</span></div>
-            <div class="est-line"><span>Estimated size</span><span id="est-size" class="mono">—</span></div>
-            <div class="est-line muted"><span>Already cached</span><span id="est-cached" class="mono">—</span></div>
-            <div id="est-warning" class="est-warning hidden"></div>
-          </div>
+          <!-- ============ REFERENCE pane ============ -->
+          <div id="pane-reference" class="dl-pane hidden">
+            <p class="pane-blurb">
+              Caches rendered map images (topo / satellite) for offline context.
+              These are pictures, not data — terrain lives in the Terrain tab.
+            </p>
 
-          <!-- active job progress -->
-          <div id="dl-progress" class="progress-box hidden">
-            <div class="progress-bar"><div id="progress-fill" class="progress-fill"></div></div>
-            <div class="progress-stats">
-              <span id="prog-count" class="mono">0 / 0</span>
-              <span id="prog-rate" class="mono">—</span>
-              <span id="prog-eta" class="mono">ETA —</span>
+            <div class="field">
+              <label class="field-label">Map layer</label>
+              <select id="dl-layer" class="select"></select>
             </div>
-            <div class="progress-stats">
-              <span id="prog-bytes" class="mono muted">0 MB</span>
-              <span id="prog-failed" class="mono muted">0 failed</span>
+
+            <div class="field">
+              <label class="field-label">Detail (zoom range)
+                <span id="dl-zoom-readout" class="mono"></span>
+              </label>
+              <div class="zoom-row">
+                <span class="mono small">min</span>
+                <input type="range" id="dl-minzoom" min="5" max="16" value="5" />
+                <span class="mono small">max</span>
+                <input type="range" id="dl-maxzoom" min="5" max="16" value="12" />
+              </div>
             </div>
-          </div>
 
-          <!-- cached layers summary -->
-          <div class="field">
-            <label class="field-label">Cached on this computer</label>
-            <div id="cache-list" class="cache-list"></div>
-          </div>
-        </div>
+            <div id="dl-estimate" class="estimate-box">
+              <div class="est-line"><span>Estimated tiles</span><span id="est-tiles" class="mono">—</span></div>
+              <div class="est-line"><span>Estimated size</span><span id="est-size" class="mono">—</span></div>
+              <div class="est-line muted"><span>Already cached</span><span id="est-cached" class="mono">—</span></div>
+              <div id="est-warning" class="est-warning hidden"></div>
+            </div>
 
-        <div class="modal-foot">
-          <div id="dl-idle-actions">
-            <button id="btn-start-download" class="btn btn-primary">Start Download</button>
-          </div>
-          <div id="dl-active-actions" class="hidden">
-            <button id="btn-pause" class="btn">Pause</button>
-            <button id="btn-resume" class="btn hidden">Resume</button>
-            <button id="btn-cancel" class="btn btn-danger">Cancel</button>
+            <div id="dl-progress" class="progress-box hidden">
+              <div class="progress-bar"><div id="progress-fill" class="progress-fill"></div></div>
+              <div class="progress-stats">
+                <span id="prog-count" class="mono">0 / 0</span>
+                <span id="prog-rate" class="mono">—</span>
+                <span id="prog-eta" class="mono">ETA —</span>
+              </div>
+              <div class="progress-stats">
+                <span id="prog-bytes" class="mono muted">0 MB</span>
+                <span id="prog-failed" class="mono muted">0 failed</span>
+              </div>
+            </div>
+
+            <div id="dl-idle-actions">
+              <button id="btn-start-download" class="btn btn-primary btn-wide">Start download</button>
+            </div>
+            <div id="dl-active-actions" class="row-actions hidden">
+              <button id="btn-pause" class="btn">Pause</button>
+              <button id="btn-resume" class="btn hidden">Resume</button>
+              <button id="btn-cancel" class="btn btn-danger">Cancel</button>
+            </div>
+
+            <div class="field" style="margin-top:14px">
+              <label class="field-label">Cached reference maps</label>
+              <div id="cache-list" class="cache-list"></div>
+            </div>
           </div>
         </div>
       </div>
@@ -190,11 +245,12 @@
         <div class="first-mark">◆</div>
         <h1>Welcome to ProspectorMap</h1>
         <p>
-          ProspectorMap works best <strong>offline</strong>. Download a map area
-          once and it renders instantly in the field with no signal. Arizona is
-          ready as a starter region — draw your own area anywhere on the map.
+          Draw a box over ground you care about and ProspectorMap fetches the
+          <strong>best elevation data that exists for it</strong> — lidar-mapped
+          bare earth where available — then builds fast offline hillshade and 3D
+          terrain from it. No signal needed in the field.
         </p>
-        <button id="first-run-download" class="btn btn-primary">Download an area to begin</button>
+        <button id="first-run-download" class="btn btn-primary">Get terrain for an area</button>
         <button id="first-run-dismiss" class="btn btn-ghost">Explore online first</button>
       </div>
     </div>

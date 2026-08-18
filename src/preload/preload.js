@@ -10,10 +10,31 @@
 
 const { contextBridge, ipcRenderer } = require('electron');
 
-// Keep a map from the user's callback -> the wrapped ipcRenderer listener so
-// offDownloadProgress() can remove the right one.
-const progressListeners = new Map();
-const doneListeners = new Map();
+// Event subscription helper that keeps user-callback -> wrapped-listener maps
+// so the matching off*() can remove exactly the right listener.
+function subscription(channel) {
+  const listeners = new Map();
+  return {
+    on: (cb) => {
+      const listener = (_e, payload) => cb(payload);
+      listeners.set(cb, listener);
+      ipcRenderer.on(channel, listener);
+    },
+    off: (cb) => {
+      const listener = listeners.get(cb);
+      if (listener) {
+        ipcRenderer.removeListener(channel, listener);
+        listeners.delete(cb);
+      }
+    },
+  };
+}
+
+const terrainProgress = subscription('terrain:progress');
+const terrainDone = subscription('terrain:done');
+const terrainError = subscription('terrain:error');
+const downloadProgress = subscription('download:progress');
+const downloadDone = subscription('download:done');
 
 const api = {
   // ---- providers & regions ----
@@ -22,40 +43,32 @@ const api = {
   saveRegion: (region) => ipcRenderer.invoke('regions:save', region),
   deleteRegion: (id) => ipcRenderer.invoke('regions:delete', id),
 
-  // ---- cache ----
-  getCacheStats: () => ipcRenderer.invoke('cache:stats'),
+  // ---- terrain (primary acquisition path) ----
+  discoverTerrain: (bbox, providerId) =>
+    ipcRenderer.invoke('terrain:discover', { providerId, bbox }),
+  acquireTerrain: (datasetTag) => ipcRenderer.invoke('terrain:acquire', { datasetTag }),
+  pauseTerrain: () => ipcRenderer.invoke('terrain:pause'),
+  resumeTerrain: () => ipcRenderer.invoke('terrain:resume'),
+  cancelTerrain: () => ipcRenderer.invoke('terrain:cancel'),
+  getTerrainStatus: () => ipcRenderer.invoke('terrain:status'),
+  onTerrainProgress: terrainProgress.on,
+  offTerrainProgress: terrainProgress.off,
+  onTerrainDone: terrainDone.on,
+  offTerrainDone: terrainDone.off,
+  onTerrainError: terrainError.on,
+  offTerrainError: terrainError.off,
 
-  // ---- download ----
+  // ---- reference-layer cache ----
+  getCacheStats: () => ipcRenderer.invoke('cache:stats'),
   estimateDownload: (job) => ipcRenderer.invoke('download:estimate', job),
   startDownload: (job) => ipcRenderer.invoke('download:start', job),
   pauseDownload: () => ipcRenderer.invoke('download:pause'),
   resumeDownload: () => ipcRenderer.invoke('download:resume'),
   cancelDownload: () => ipcRenderer.invoke('download:cancel'),
-
-  onDownloadProgress: (cb) => {
-    const listener = (_e, payload) => cb(payload);
-    progressListeners.set(cb, listener);
-    ipcRenderer.on('download:progress', listener);
-  },
-  offDownloadProgress: (cb) => {
-    const listener = progressListeners.get(cb);
-    if (listener) {
-      ipcRenderer.removeListener('download:progress', listener);
-      progressListeners.delete(cb);
-    }
-  },
-  onDownloadDone: (cb) => {
-    const listener = (_e, payload) => cb(payload);
-    doneListeners.set(cb, listener);
-    ipcRenderer.on('download:done', listener);
-  },
-  offDownloadDone: (cb) => {
-    const listener = doneListeners.get(cb);
-    if (listener) {
-      ipcRenderer.removeListener('download:done', listener);
-      doneListeners.delete(cb);
-    }
-  },
+  onDownloadProgress: downloadProgress.on,
+  offDownloadProgress: downloadProgress.off,
+  onDownloadDone: downloadDone.on,
+  offDownloadDone: downloadDone.off,
 
   // ---- elevation & geocoding ----
   getElevation: (lat, lng, providerId) =>
@@ -66,9 +79,6 @@ const api = {
   // ---- settings ----
   getSetting: (key, fallback) => ipcRenderer.invoke('setting:get', { key, fallback }),
   setSetting: (key, value) => ipcRenderer.invoke('setting:set', { key, value }),
-
-  // ---- history ----
-  getDownloadHistory: () => ipcRenderer.invoke('history:get'),
 };
 
 contextBridge.exposeInMainWorld('ProspectorAPI', api);

@@ -14,13 +14,16 @@
     "vendor": "node scripts/copy-vendor.js",
     "icon": "node scripts/make-icon.js",
     "rebuild": "electron-rebuild -f -w better-sqlite3",
-    "test": "node test/tile-coords.test.js",
+    "test": "node test/run-all.js",
+    "test:live": "electron test/terrain-smoke.js",
     "start": "npm run vendor && electron .",
     "dist": "npm run vendor && npm run icon && electron-builder --win nsis",
     "build": "npm run dist"
   },
   "dependencies": {
-    "better-sqlite3": "^12.11.1"
+    "better-sqlite3": "^12.11.1",
+    "geotiff": "^3.0.5",
+    "proj4": "^2.21.0"
   },
   "devDependencies": {
     "@electron/rebuild": "^4.0.4",

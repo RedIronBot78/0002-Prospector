@@ -21,11 +21,17 @@
 
   const ui = await window.ProspectorAPI.getSetting('ui', null);
   if (ui) {
-    if (ui.layerVisible) PM.state.layerVisible = ui.layerVisible;
-    if (ui.layerOpacity) PM.state.layerOpacity = ui.layerOpacity;
+    if (ui.terrain) Object.assign(PM.state.terrain, ui.terrain);
+    if (ui.reference) {
+      for (const id of Object.keys(PM.state.reference)) {
+        if (ui.reference[id]) Object.assign(PM.state.reference[id], ui.reference[id]);
+      }
+    }
     if (typeof ui.onlineFallback === 'boolean') PM.state.onlineFallback = ui.onlineFallback;
     if (ui.currentMode) PM.state.currentMode = ui.currentMode;
   }
+  // 3D never persists as on — it needs a deliberate toggle after launch.
+  PM.state.terrain.threeD = false;
 
   // pick active region (saved or first built-in = Arizona)
   PM.state.activeRegion =
@@ -34,9 +40,11 @@
     null;
 
   // ---- 2. build map + layers ----------------------------------------------
+  const terrainStatus = await window.ProspectorAPI.getTerrainStatus();
   await PM.map.init(PM.state.activeRegion);
   const provider = PM.state.providers.find((p) => p.id === PM.state.activeProviderId);
-  PM.map.addTerrainLayers(provider);
+  PM.map.addReferenceLayers(provider);
+  PM.map.addTerrainLayers(provider, terrainStatus);
 
   // ---- 3. init UI modules -------------------------------------------------
   PM.layers.build();
@@ -75,7 +83,7 @@
     // first-run actions
     $('first-run-download').addEventListener('click', () => {
       $('first-run').classList.add('hidden');
-      PM.download.open();
+      PM.download.open('terrain');
     });
     $('first-run-dismiss').addEventListener('click', () =>
       $('first-run').classList.add('hidden')
@@ -102,9 +110,25 @@
         case 'l': case 'L':
           PM.status.setMode(PM.map.cycleMode());
           break;
-        case '1': PM.map.toggleMode('hillshade'); PM.status.setMode(PM.state.currentMode); break;
-        case '2': PM.map.toggleMode('topo'); PM.status.setMode(PM.state.currentMode); break;
-        case '3': PM.map.toggleMode('imagery'); PM.status.setMode(PM.state.currentMode); break;
+        case '1':
+          PM.map.setTerrainHillshade(!PM.state.terrain.hillshade);
+          PM.layers.refresh();
+          PM.status.setMode(PM.state.currentMode);
+          break;
+        case '2':
+          PM.map.setReferenceVisible('topo', !PM.state.reference.topo.on);
+          PM.layers.refresh();
+          PM.status.setMode(PM.state.currentMode);
+          break;
+        case '3':
+          PM.map.setReferenceVisible('imagery', !PM.state.reference.imagery.on);
+          PM.layers.refresh();
+          PM.status.setMode(PM.state.currentMode);
+          break;
+        case 't': case 'T':
+          PM.map.set3D(!PM.state.terrain.threeD);
+          PM.layers.refresh();
+          break;
         case 'd': case 'D': PM.download.open(); break;
         case 'a': case 'A':
           PM.draw.isActive() ? PM.draw.exit() : PM.draw.enter();
@@ -131,17 +155,13 @@
 
   // ---- first-run card ------------------------------------------------------
   async function initFirstRun() {
-    const stats = await window.ProspectorAPI.getCacheStats();
-    const hasCache = stats.some((s) => s.exists && s.tileCount > 0);
-    if (!hasCache) $('first-run').classList.remove('hidden');
+    const refStats = await window.ProspectorAPI.getCacheStats();
+    const hasAnything =
+      terrainStatus.demTileCount > 0 || refStats.some((x) => x.exists && x.tileCount > 0);
+    if (!hasAnything) $('first-run').classList.remove('hidden');
 
-    // auto-dismiss once any cache exists (after a completed download)
-    window.ProspectorAPI.onDownloadDone(() => {
-      window.ProspectorAPI.getCacheStats().then((s) => {
-        if (s.some((x) => x.exists && x.tileCount > 0))
-          $('first-run').classList.add('hidden');
-      });
-    });
+    // auto-dismiss once terrain exists (after a completed acquisition)
+    window.ProspectorAPI.onTerrainDone(() => $('first-run').classList.add('hidden'));
   }
 
   // ---- settings persistence -----------------------------------------------
@@ -151,8 +171,12 @@
       clearTimeout(saveTimer);
       saveTimer = setTimeout(() => {
         window.ProspectorAPI.setSetting('ui', {
-          layerVisible: PM.state.layerVisible,
-          layerOpacity: PM.state.layerOpacity,
+          terrain: {
+            hillshade: PM.state.terrain.hillshade,
+            hillshadeIntensity: PM.state.terrain.hillshadeIntensity,
+            preview: PM.state.terrain.preview,
+          },
+          reference: PM.state.reference,
           onlineFallback: PM.state.onlineFallback,
           currentMode: PM.state.currentMode,
           activeRegionId: PM.state.activeRegion ? PM.state.activeRegion.id : null,

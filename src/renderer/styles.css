@@ -228,6 +228,46 @@ input[type=range] { accent-color: var(--accent); cursor: pointer; height: 4px; }
 .progress-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--accent-hover)); transition: width 250ms ease; }
 .progress-stats { display: flex; justify-content: space-between; margin-top: 6px; font-size: 11px; }
 
+/* ---------- download modal: tabs, terrain plan card ---------- */
+#dl-tabs { margin-bottom: 14px; }
+.dl-pane .pane-blurb { color: var(--muted); font-size: 11px; line-height: 1.5; margin: 0 0 12px; }
+.btn-wide { width: 100%; }
+.row-actions { display: flex; gap: 8px; margin-top: 10px; justify-content: flex-end; }
+
+.plan-card {
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: var(--radius-control); padding: 12px; margin-top: 12px;
+}
+.plan-message { font-size: 12px; line-height: 1.5; margin-bottom: 10px; }
+.plan-badges { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.badge {
+  font-size: 10px; padding: 3px 8px; border-radius: 10px;
+  background: var(--surface); border: 1px solid var(--border); color: var(--text);
+  white-space: nowrap;
+}
+.badge-gold { color: #1a1400; background: var(--accent); border-color: var(--accent); font-weight: 600; }
+.badge-ok { color: var(--success); border-color: #2a4a35; }
+.badge-sm { padding: 1px 6px; font-size: 9px; }
+
+.plan-advanced { margin: 4px 0 12px; }
+.plan-advanced summary { font-size: 11px; color: var(--muted); cursor: pointer; }
+.plan-advanced summary:hover { color: var(--text); }
+.alt-row {
+  display: flex; align-items: center; gap: 8px; padding: 7px 4px;
+  font-size: 11px; cursor: pointer; border-bottom: 1px solid rgba(46,46,46,0.5);
+}
+.alt-row:last-child { border-bottom: none; }
+input[type=radio] { accent-color: var(--accent); }
+
+.phase-label { font-size: 11px; color: var(--accent-hover); margin-bottom: 6px; }
+.tp-files { margin-top: 8px; display: flex; flex-direction: column; gap: 3px; }
+.tp-file { display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); }
+.tp-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 300px; }
+
+.terrain-summary { font-size: 10px; color: var(--muted); padding: 8px 0 2px; line-height: 1.5; }
+.terrain-summary a { color: var(--accent); text-decoration: none; }
+.terrain-summary a:hover { color: var(--accent-hover); }
+
 .cache-list { display: flex; flex-direction: column; gap: 6px; }
 .cache-row { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-control); font-size: 12px; }
 .cache-row .cache-meta { color: var(--muted); font-size: 11px; }

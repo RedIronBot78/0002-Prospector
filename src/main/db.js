@@ -47,6 +47,40 @@ function init(userDataPath) {
     );
 
     /* -----------------------------------------------------------------------
+     * TERRAIN metadata — which source elevation files exist locally and which
+     * user areas were built from them. terrain_files is the duplicate-
+     * avoidance ledger (keyed by the provider's stable product sourceId) and
+     * the index behind offline point-elevation lookups.
+     * --------------------------------------------------------------------- */
+    CREATE TABLE IF NOT EXISTS terrain_files (
+      source_id    TEXT PRIMARY KEY,  -- provider product id (TNM sourceId)
+      dataset      TEXT,              -- e.g. 'Digital Elevation Model (DEM) 1 meter'
+      title        TEXT,
+      resolution_m REAL,
+      lidar        INTEGER,           -- 1 = lidar-derived bare earth
+      size_bytes   INTEGER,
+      url          TEXT,
+      bbox         TEXT,              -- JSON {west,south,east,north} (WGS84)
+      pub_date     TEXT,
+      local_path   TEXT,
+      status       TEXT,              -- complete | failed
+      downloaded_at INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS terrain_areas (
+      id           TEXT PRIMARY KEY,
+      name         TEXT,
+      bbox         TEXT,              -- JSON {west,south,east,north}
+      dataset      TEXT,
+      label        TEXT,              -- user-facing dataset label
+      resolution_m REAL,
+      lidar        INTEGER,
+      min_zoom     INTEGER, max_zoom INTEGER,
+      file_ids     TEXT,              -- JSON [sourceId,...]
+      status       TEXT,              -- complete | partial
+      created_at   INTEGER
+    );
+
+    /* -----------------------------------------------------------------------
      * EXTENSION POINT (future user features). These tables are created now so
      * the schema is forward-compatible; the renderer's layer scaffolding can
      * begin reading/writing them without a migration.
@@ -179,13 +213,140 @@ function recordDownload(rec) {
   }
 }
 
-function getDownloadHistory(limit = 50) {
+// ---- terrain files ---------------------------------------------------------
+function rowToTerrainFile(r) {
+  return {
+    sourceId: r.source_id,
+    dataset: r.dataset,
+    title: r.title,
+    resolutionM: r.resolution_m,
+    lidarDerived: !!r.lidar,
+    sizeBytes: r.size_bytes,
+    url: r.url,
+    bbox: r.bbox ? JSON.parse(r.bbox) : null,
+    pubDate: r.pub_date,
+    localPath: r.local_path,
+    status: r.status,
+    downloadedAt: r.downloaded_at,
+  };
+}
+
+function upsertTerrainFile(f) {
+  try {
+    db.prepare(
+      `INSERT INTO terrain_files
+         (source_id,dataset,title,resolution_m,lidar,size_bytes,url,bbox,pub_date,local_path,status,downloaded_at)
+       VALUES (@sourceId,@dataset,@title,@resolutionM,@lidar,@sizeBytes,@url,@bbox,@pubDate,@localPath,@status,@now)
+       ON CONFLICT(source_id) DO UPDATE SET
+         local_path=excluded.local_path, status=excluded.status,
+         downloaded_at=excluded.downloaded_at, size_bytes=excluded.size_bytes`
+    ).run({
+      sourceId: f.sourceId,
+      dataset: f.dataset || null,
+      title: f.title || null,
+      resolutionM: f.resolutionM || null,
+      lidar: f.lidarDerived ? 1 : 0,
+      sizeBytes: f.sizeBytes || 0,
+      url: f.url || null,
+      bbox: f.bbox ? JSON.stringify(f.bbox) : null,
+      pubDate: f.pubDate || null,
+      localPath: f.localPath || null,
+      status: f.status || 'complete',
+      now: Date.now(),
+    });
+    return true;
+  } catch (e) {
+    log.error('[db] upsertTerrainFile', e);
+    return false;
+  }
+}
+
+function getTerrainFile(sourceId) {
+  try {
+    const r = db.prepare('SELECT * FROM terrain_files WHERE source_id=?').get(sourceId);
+    return r ? rowToTerrainFile(r) : null;
+  } catch (e) {
+    log.error('[db] getTerrainFile', e);
+    return null;
+  }
+}
+
+function listTerrainFiles(status = null) {
+  try {
+    const rows = status
+      ? db.prepare('SELECT * FROM terrain_files WHERE status=? ORDER BY resolution_m ASC').all(status)
+      : db.prepare('SELECT * FROM terrain_files ORDER BY resolution_m ASC').all();
+    return rows.map(rowToTerrainFile);
+  } catch (e) {
+    log.error('[db] listTerrainFiles', e);
+    return [];
+  }
+}
+
+function deleteTerrainFile(sourceId) {
+  try {
+    db.prepare('DELETE FROM terrain_files WHERE source_id=?').run(sourceId);
+    return true;
+  } catch (e) {
+    log.error('[db] deleteTerrainFile', e);
+    return false;
+  }
+}
+
+// ---- terrain areas ---------------------------------------------------------
+function saveTerrainArea(a) {
+  try {
+    db.prepare(
+      `INSERT INTO terrain_areas
+         (id,name,bbox,dataset,label,resolution_m,lidar,min_zoom,max_zoom,file_ids,status,created_at)
+       VALUES (@id,@name,@bbox,@dataset,@label,@resolutionM,@lidar,@minZoom,@maxZoom,@fileIds,@status,@now)
+       ON CONFLICT(id) DO UPDATE SET
+         name=excluded.name, bbox=excluded.bbox, dataset=excluded.dataset,
+         label=excluded.label, resolution_m=excluded.resolution_m, lidar=excluded.lidar,
+         min_zoom=excluded.min_zoom, max_zoom=excluded.max_zoom,
+         file_ids=excluded.file_ids, status=excluded.status`
+    ).run({
+      id: a.id,
+      name: a.name || null,
+      bbox: JSON.stringify(a.bbox),
+      dataset: a.dataset,
+      label: a.label || null,
+      resolutionM: a.resolutionM || null,
+      lidar: a.lidarDerived ? 1 : 0,
+      minZoom: a.minZoom,
+      maxZoom: a.maxZoom,
+      fileIds: JSON.stringify(a.fileIds || []),
+      status: a.status || 'complete',
+      now: Date.now(),
+    });
+    return true;
+  } catch (e) {
+    log.error('[db] saveTerrainArea', e);
+    return false;
+  }
+}
+
+function listTerrainAreas() {
   try {
     return db
-      .prepare('SELECT * FROM download_history ORDER BY finished_at DESC LIMIT ?')
-      .all(limit);
+      .prepare('SELECT * FROM terrain_areas ORDER BY created_at DESC')
+      .all()
+      .map((r) => ({
+        id: r.id,
+        name: r.name,
+        bbox: JSON.parse(r.bbox),
+        dataset: r.dataset,
+        label: r.label,
+        resolutionM: r.resolution_m,
+        lidarDerived: !!r.lidar,
+        minZoom: r.min_zoom,
+        maxZoom: r.max_zoom,
+        fileIds: r.file_ids ? JSON.parse(r.file_ids) : [],
+        status: r.status,
+        createdAt: r.created_at,
+      }));
   } catch (e) {
-    log.error('[db] getDownloadHistory', e);
+    log.error('[db] listTerrainAreas', e);
     return [];
   }
 }
@@ -206,6 +367,11 @@ module.exports = {
   saveRegion,
   deleteRegion,
   recordDownload,
-  getDownloadHistory,
+  upsertTerrainFile,
+  getTerrainFile,
+  listTerrainFiles,
+  deleteTerrainFile,
+  saveTerrainArea,
+  listTerrainAreas,
   close,
 };

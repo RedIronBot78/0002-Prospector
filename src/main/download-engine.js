@@ -1,19 +1,21 @@
 /*
- * download-engine.js — resumable tile downloader.
+ * download-engine.js — resumable tile downloader for REFERENCE layers only.
  * =============================================================================
+ * Caches rendered map images (topo, satellite imagery) tile-by-tile, because
+ * those sources only exist as pre-rendered tile services. TERRAIN does NOT go
+ * through here — elevation is acquired as a few large source DEM files by
+ * terrain-downloader.js and processed locally (see DEVELOPER.md).
+ *
  * Runs in the main process. A single active job at a time (matching the
  * pause/resume/cancel IPC API). Emits 'progress' / 'state' / 'done' / 'error'.
  *
- * Design goals from the spec, all implemented here:
- *   - Compute the full tile list for a bbox + zoom range.
- *   - SKIP tiles already present in the target MBTiles  -> resumable for free.
- *   - Bounded concurrency (~6) with a small delay between batches (polite).
- *   - Per-tile retry w/ backoff, then record failed and move on (one bad tile
- *     never halts the job).
- *   - Batched SQLite transactions for write speed.
- *   - Regular progress: done / total / failed / bytes / rate / ETA.
- *   - Pause / resume / cancel cleanly.
- *   - estimate() reports tile count + on-disk size before starting.
+ *   - Computes the full tile list for a bbox + zoom range.
+ *   - SKIPS tiles already present in the target MBTiles -> resumable for free.
+ *   - Bounded concurrency with a small delay between batches: this hits an
+ *     interactive USGS tile API, so politeness matters here.
+ *   - Per-tile retry w/ backoff; one bad tile never halts the job.
+ *   - Batched SQLite transactions; regular progress with rate + ETA.
+ *   - Pause / resume / cancel; estimate() before starting.
  * ============================================================================
  */
 'use strict';
@@ -68,7 +70,7 @@ class DownloadEngine extends EventEmitter {
   // already cached, applies an average byte size per tile.
   // -------------------------------------------------------------------------
   estimate(job) {
-    const layer = config.getLayer(job.providerId, job.layerId);
+    const layer = config.getReferenceLayer(job.providerId, job.layerId);
     if (!layer) throw new Error(`unknown layer ${job.providerId}/${job.layerId}`);
     const minZoom = clampZoom(job.minZoom, layer);
     const maxZoom = clampZoom(job.maxZoom, layer);
@@ -106,7 +108,7 @@ class DownloadEngine extends EventEmitter {
   async start(job) {
     if (this.isBusy()) throw new Error('a download is already in progress');
 
-    const layer = config.getLayer(job.providerId, job.layerId);
+    const layer = config.getReferenceLayer(job.providerId, job.layerId);
     if (!layer) throw new Error(`unknown layer ${job.providerId}/${job.layerId}`);
 
     this._reset();

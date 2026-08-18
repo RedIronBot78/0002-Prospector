@@ -2,7 +2,8 @@
 /*
  * make-icon.js
  * -----------------------------------------------------------------------------
- * Generates a placeholder application icon with ZERO external dependencies.
+ * Generates a placeholder application icon (no dependencies beyond Node and
+ * the app's own PNG encoder).
  *
  * Produces:
  *   build/icon.png  (256x256 RGBA, also handy for docs / Linux)
@@ -17,7 +18,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const zlib = require('zlib');
+const { encodePng } = require('../src/main/png');
 
 const SIZE = 256;
 const outDir = path.resolve(__dirname, '..', 'build');
@@ -113,62 +114,6 @@ function draw() {
 }
 
 // ---------------------------------------------------------------------------
-// PNG encoder (RGBA, 8-bit, no filtering) — zlib for IDAT
-// ---------------------------------------------------------------------------
-const CRC_TABLE = (() => {
-  const t = new Int32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    t[n] = c;
-  }
-  return t;
-})();
-
-function crc32(buf) {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
-}
-
-function chunk(type, data) {
-  const len = Buffer.alloc(4);
-  len.writeUInt32BE(data.length, 0);
-  const typeBuf = Buffer.from(type, 'ascii');
-  const crcBuf = Buffer.alloc(4);
-  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
-  return Buffer.concat([len, typeBuf, data, crcBuf]);
-}
-
-function encodePng(cv) {
-  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(cv.w, 0);
-  ihdr.writeUInt32BE(cv.h, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 6; // color type RGBA
-  ihdr[10] = 0; // compression
-  ihdr[11] = 0; // filter
-  ihdr[12] = 0; // interlace
-
-  // raw scanlines with filter byte 0
-  const stride = cv.w * 4;
-  const raw = Buffer.alloc((stride + 1) * cv.h);
-  for (let y = 0; y < cv.h; y++) {
-    raw[y * (stride + 1)] = 0;
-    cv.data.copy(raw, y * (stride + 1) + 1, y * stride, y * stride + stride);
-  }
-  const idat = zlib.deflateSync(raw, { level: 9 });
-
-  return Buffer.concat([
-    sig,
-    chunk('IHDR', ihdr),
-    chunk('IDAT', idat),
-    chunk('IEND', Buffer.alloc(0)),
-  ]);
-}
-
-// ---------------------------------------------------------------------------
 // ICO container wrapping a single 256x256 PNG (Vista+ PNG-in-ICO)
 // ---------------------------------------------------------------------------
 function encodeIco(pngBuf) {
@@ -193,7 +138,7 @@ function encodeIco(pngBuf) {
 function main() {
   fs.mkdirSync(outDir, { recursive: true });
   const cv = draw();
-  const png = encodePng(cv);
+  const png = encodePng(cv.data, cv.w, cv.h, { channels: 4, level: 9 });
   fs.writeFileSync(path.join(outDir, 'icon.png'), png);
   fs.writeFileSync(path.join(outDir, 'icon.ico'), encodeIco(png));
   console.log('[make-icon] wrote build/icon.png and build/icon.ico');

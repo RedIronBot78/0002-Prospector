@@ -1,18 +1,28 @@
 /* =============================================================================
- * map.js — MapLibre setup, terrain raster layers, and the public extension API.
+ * map.js — MapLibre setup, terrain + reference layers, public extension API.
  * =============================================================================
  * Layer model (see constants.js PM.LAYERS for the authoritative z-order):
- *   For each terrain mode we add a PAIR of raster layers:
- *     remote-<mode>  online live tiles (fallback, lowest priority)
- *     local-<mode>   cached tiles via the offline ptiles:// protocol (on top)
- *   Because the local protocol returns 204 on a miss, uncached areas fall
- *   through to the remote layer when the online fallback is enabled, and are
- *   simply blank when offline — the map never shows a broken tile.
+ *
+ *   REFERENCE (topo, imagery): a PAIR of raster layers each —
+ *     remote-<id>  online live tiles (fallback, lowest priority)
+ *     local-<id>   cached tiles via the offline ptiles:// protocol (on top)
+ *
+ *   TERRAIN: one raster-dem source (ptiles://terrain-dem, terrarium-encoded,
+ *     built locally from downloaded USGS elevation data) drives BOTH the GPU
+ *     hillshade layer and 3D terrain — different views of the same ground.
+ *     A live pre-rendered relief raster ('preview-relief') sits underneath as
+ *     an online-only stand-in for areas without local terrain.
+ *
+ * Because ptiles:// returns 204 on a miss, uncached areas fall through to the
+ * online layers when connected, and stay dark offline — never a broken tile.
  * ========================================================================== */
 'use strict';
 
 (function () {
   let map = null;
+
+  const TERRAIN_SRC = 'src-terrain-dem';
+  const TERRAIN_EXAGGERATION = 1.15;
 
   // Minimal inline dark style — just a dark background. All real layers are
   // added at runtime. Guarantees we never flash a white/blank map.
@@ -41,7 +51,7 @@
       center,
       zoom,
       minZoom: 5,
-      maxZoom: 16,
+      maxZoom: 17, // z17 ≈ 1 m/px at mid-latitudes — matches 1 m lidar DEMs
       maxPitch: 75,
       dragRotate: true, // right-click / ctrl-drag rotates & pitches into 3D
       pitchWithRotate: true,
@@ -49,7 +59,6 @@
       fadeDuration: 80,
     });
 
-    // Controls — kept to the corners so the map stays the hero.
     map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'bottom-right');
     map.addControl(new maplibregl.ScaleControl({ unit: 'imperial' }), 'bottom-left');
     map.addControl(new maplibregl.ScaleControl({ unit: 'metric' }), 'bottom-left');
@@ -73,22 +82,16 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Build the local+remote raster layer pairs from provider config.
+  // Reference layers: cached-local over live-remote raster pairs.
   // ---------------------------------------------------------------------------
-  function addTerrainLayers(provider) {
-    const providerId = provider.id;
-
-    for (const mode of PM.TERRAIN_ORDER) {
-      const layer = provider.tileLayers[mode];
+  function addReferenceLayers(provider) {
+    for (const id of PM.REFERENCE_ORDER) {
+      const layer = provider.referenceLayers[id];
       if (!layer) continue;
 
-      const remoteSrc = `src-remote-${mode}`;
-      const localSrc = `src-local-${mode}`;
-      const remoteId = `remote-${mode}`;
-      const localId = `local-${mode}`;
+      const remoteSrc = `src-remote-${id}`;
+      const localSrc = `src-local-${id}`;
 
-      // Remote (online) fallback source — uses the provider URL template
-      // directly; {z}/{y}/{x} order is honored by MapLibre token replacement.
       if (!map.getSource(remoteSrc)) {
         map.addSource(remoteSrc, {
           type: 'raster',
@@ -96,47 +99,136 @@
           tileSize: 256,
           minzoom: layer.minZoom || 0,
           maxzoom: layer.maxZoom || 16,
-          attribution: '',
         });
       }
-      // Local (offline) source — served from our privileged ptiles:// protocol.
       if (!map.getSource(localSrc)) {
         map.addSource(localSrc, {
           type: 'raster',
-          tiles: [`ptiles://${providerId}-${mode}/{z}/{x}/{y}`],
+          tiles: [`ptiles://${provider.id}-${id}/{z}/{x}/{y}`],
           tileSize: 256,
           minzoom: 0,
           maxzoom: layer.maxZoom || 16,
         });
       }
 
-      const visible = !!PM.state.layerVisible[mode];
-      const opacity = PM.state.layerOpacity[mode];
+      const st = PM.state.reference[id];
+      const visible = !!(st && st.on);
+      const opacity = st ? st.opacity : 1;
 
-      if (!map.getLayer(remoteId)) {
-        map.addLayer({
-          id: remoteId,
-          type: 'raster',
-          source: remoteSrc,
-          layout: { visibility: visible && PM.state.onlineFallback ? 'visible' : 'none' },
-          paint: { 'raster-opacity': opacity, 'raster-fade-duration': 120 },
-        });
-      }
-      if (!map.getLayer(localId)) {
-        map.addLayer({
-          id: localId,
-          type: 'raster',
-          source: localSrc,
-          layout: { visibility: visible ? 'visible' : 'none' },
-          paint: { 'raster-opacity': opacity, 'raster-fade-duration': 120 },
-        });
-      }
+      map.addLayer({
+        id: `remote-${id}`,
+        type: 'raster',
+        source: remoteSrc,
+        layout: { visibility: visible && PM.state.onlineFallback ? 'visible' : 'none' },
+        paint: { 'raster-opacity': opacity, 'raster-fade-duration': 120 },
+      });
+      map.addLayer({
+        id: `local-${id}`,
+        type: 'raster',
+        source: localSrc,
+        layout: { visibility: visible ? 'visible' : 'none' },
+        paint: { 'raster-opacity': opacity, 'raster-fade-duration': 120 },
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Terrain: preview relief (online) under local raster-dem hillshade.
+  //
+  // The raster-dem source is only created when local terrain actually exists,
+  // and is bounded to the ground we hold. Requesting DEM tiles we don't have is
+  // not harmless: MapLibre would need a miss response for each, and a bounded
+  // source simply never asks. refreshTerrainSource() rebuilds it after an
+  // acquisition so newly-downloaded ground appears immediately.
+  // ---------------------------------------------------------------------------
+  function unionBounds(areas) {
+    if (!areas || !areas.length) return null;
+    return areas.reduce(
+      (acc, a) =>
+        acc
+          ? {
+              west: Math.min(acc.west, a.bbox.west),
+              south: Math.min(acc.south, a.bbox.south),
+              east: Math.max(acc.east, a.bbox.east),
+              north: Math.max(acc.north, a.bbox.north),
+            }
+          : { ...a.bbox },
+      null
+    );
+  }
+
+  function buildTerrainSource(status) {
+    const b = unionBounds(status && status.areas);
+    if (!b) return false;
+
+    const t = PM.state.terrain;
+    map.addSource(TERRAIN_SRC, {
+      type: 'raster-dem',
+      tiles: ['ptiles://terrain-dem/{z}/{x}/{y}'],
+      tileSize: 256,
+      encoding: 'terrarium',
+      minzoom: PM.TERRAIN_MIN_ZOOM,
+      maxzoom: 17,
+      bounds: [b.west, b.south, b.east, b.north],
+    });
+    map.addLayer(
+      {
+        id: PM.LAYERS.TERRAIN_HILLSHADE,
+        type: 'hillshade',
+        source: TERRAIN_SRC,
+        layout: { visibility: t.hillshade ? 'visible' : 'none' },
+        paint: {
+          'hillshade-exaggeration': t.hillshadeIntensity,
+          'hillshade-shadow-color': '#000000',
+          'hillshade-highlight-color': '#ffffff',
+          'hillshade-accent-color': '#000000',
+        },
+      },
+      map.getLayer(PM.VECTOR_ANCHOR) ? PM.VECTOR_ANCHOR : undefined
+    );
+    return true;
+  }
+
+  // Rebuild the terrain source/layer against current holdings.
+  async function refreshTerrainSource() {
+    const status = await window.ProspectorAPI.getTerrainStatus();
+    const was3D = PM.state.terrain.threeD;
+    if (was3D) map.setTerrain(null); // release the source before removing it
+    if (map.getLayer(PM.LAYERS.TERRAIN_HILLSHADE)) map.removeLayer(PM.LAYERS.TERRAIN_HILLSHADE);
+    if (map.getSource(TERRAIN_SRC)) map.removeSource(TERRAIN_SRC);
+    const built = buildTerrainSource(status);
+    if (built && was3D) {
+      map.setTerrain({ source: TERRAIN_SRC, exaggeration: TERRAIN_EXAGGERATION });
+    } else if (!built) {
+      PM.state.terrain.threeD = false;
+    }
+    return built;
+  }
+
+  function addTerrainLayers(provider, terrainStatus) {
+    const t = PM.state.terrain;
+
+    if (provider.terrainPreviewUrlTemplate && !map.getSource('src-preview-relief')) {
+      map.addSource('src-preview-relief', {
+        type: 'raster',
+        tiles: [provider.terrainPreviewUrlTemplate],
+        tileSize: 256,
+        minzoom: 0,
+        maxzoom: 16,
+      });
+      map.addLayer({
+        id: PM.LAYERS.PREVIEW_RELIEF,
+        type: 'raster',
+        source: 'src-preview-relief',
+        layout: { visibility: t.preview ? 'visible' : 'none' },
+        paint: { 'raster-opacity': 1, 'raster-fade-duration': 120 },
+      });
     }
 
     /* -------------------------------------------------------------------------
      * LAYER EXTENSION POINT — vector-overlay anchor.
-     * We add an invisible placeholder layer named PM.LAYERS.WAYPOINTS at the top
-     * of the terrain stack. Extension modules call
+     * An invisible placeholder layer named PM.LAYERS.WAYPOINTS marks the top of
+     * the terrain stack. Extension modules call
      *   window.ProspectorMap.addVectorLayer(id, geojson, style)
      * which inserts BEFORE this anchor, so overlays land above terrain but below
      * user waypoints — without any module editing core files. See DEVELOPER.md.
@@ -146,8 +238,6 @@
         type: 'geojson',
         data: { type: 'FeatureCollection', features: [] },
       });
-    }
-    if (!map.getLayer(PM.LAYERS.WAYPOINTS)) {
       map.addLayer({
         id: PM.LAYERS.WAYPOINTS,
         type: 'circle',
@@ -160,56 +250,96 @@
         },
       });
     }
+
+    // Finally the DEM source itself (inserted below the waypoint anchor).
+    buildTerrainSource(terrainStatus);
   }
 
-  // ---- terrain visibility / opacity (used by the layer panel) --------------
-  function setTerrainVisible(mode, visible) {
-    PM.state.layerVisible[mode] = visible;
-    const localId = `local-${mode}`;
-    const remoteId = `remote-${mode}`;
-    if (map.getLayer(localId))
-      map.setLayoutProperty(localId, 'visibility', visible ? 'visible' : 'none');
-    if (map.getLayer(remoteId))
+  // ---- terrain view controls ----------------------------------------------
+  function setTerrainHillshade(on) {
+    PM.state.terrain.hillshade = on;
+    if (map.getLayer(PM.LAYERS.TERRAIN_HILLSHADE)) {
+      map.setLayoutProperty(PM.LAYERS.TERRAIN_HILLSHADE, 'visibility', on ? 'visible' : 'none');
+    }
+    if (on) PM.state.currentMode = 'terrain';
+  }
+
+  function setHillshadeIntensity(v) {
+    PM.state.terrain.hillshadeIntensity = v;
+    if (map.getLayer(PM.LAYERS.TERRAIN_HILLSHADE)) {
+      map.setPaintProperty(PM.LAYERS.TERRAIN_HILLSHADE, 'hillshade-exaggeration', v);
+    }
+  }
+
+  function setPreviewRelief(on) {
+    PM.state.terrain.preview = on;
+    if (map.getLayer(PM.LAYERS.PREVIEW_RELIEF)) {
+      map.setLayoutProperty(PM.LAYERS.PREVIEW_RELIEF, 'visibility', on ? 'visible' : 'none');
+    }
+  }
+
+  function set3D(on) {
+    // 3D needs the local elevation source; without downloaded terrain there is
+    // nothing to drape the camera over.
+    if (on && !map.getSource(TERRAIN_SRC)) {
+      PM.state.terrain.threeD = false;
+      if (PM.status) PM.status.toast('Download terrain for this area first');
+      return false;
+    }
+    PM.state.terrain.threeD = on;
+    if (on) {
+      map.setTerrain({ source: TERRAIN_SRC, exaggeration: TERRAIN_EXAGGERATION });
+      if (map.getPitch() < 30) map.easeTo({ pitch: 55, duration: 600 });
+    } else {
+      map.setTerrain(null);
+      map.easeTo({ pitch: 0, duration: 400 });
+    }
+    return on;
+  }
+
+  // ---- reference view controls --------------------------------------------
+  function setReferenceVisible(id, visible) {
+    if (!PM.state.reference[id]) return;
+    PM.state.reference[id].on = visible;
+    if (map.getLayer(`local-${id}`))
+      map.setLayoutProperty(`local-${id}`, 'visibility', visible ? 'visible' : 'none');
+    if (map.getLayer(`remote-${id}`))
       map.setLayoutProperty(
-        remoteId,
+        `remote-${id}`,
         'visibility',
         visible && PM.state.onlineFallback ? 'visible' : 'none'
       );
-    if (visible) PM.state.currentMode = mode;
+    if (visible) PM.state.currentMode = id;
   }
 
-  function setTerrainOpacity(mode, value) {
-    PM.state.layerOpacity[mode] = value;
-    for (const id of [`local-${mode}`, `remote-${mode}`]) {
-      if (map.getLayer(id)) map.setPaintProperty(id, 'raster-opacity', value);
+  function setReferenceOpacity(id, value) {
+    if (!PM.state.reference[id]) return;
+    PM.state.reference[id].opacity = value;
+    for (const layerId of [`local-${id}`, `remote-${id}`]) {
+      if (map.getLayer(layerId)) map.setPaintProperty(layerId, 'raster-opacity', value);
     }
   }
 
   function setOnlineFallback(enabled) {
     PM.state.onlineFallback = enabled;
-    for (const mode of PM.TERRAIN_ORDER) {
-      const remoteId = `remote-${mode}`;
-      if (map.getLayer(remoteId)) {
-        const visible = enabled && PM.state.layerVisible[mode];
-        map.setLayoutProperty(remoteId, 'visibility', visible ? 'visible' : 'none');
+    for (const id of PM.REFERENCE_ORDER) {
+      if (map.getLayer(`remote-${id}`)) {
+        const visible = enabled && PM.state.reference[id].on;
+        map.setLayoutProperty(`remote-${id}`, 'visibility', visible ? 'visible' : 'none');
       }
     }
   }
 
-  // Cycle the single "headline" mode (exclusive): hillshade -> topo -> imagery.
+  // Cycle the headline view: terrain -> topo -> imagery.
   function cycleMode() {
-    const order = PM.TERRAIN_ORDER.slice().reverse(); // hillshade, topo, imagery
-    const idx = order.indexOf(PM.state.currentMode);
-    const next = order[(idx + 1) % order.length];
-    for (const mode of PM.TERRAIN_ORDER) setTerrainVisible(mode, mode === next);
+    const order = ['terrain', 'topo', 'imagery'];
+    const next = order[(order.indexOf(PM.state.currentMode) + 1) % order.length];
+    setTerrainHillshade(next === 'terrain');
+    setPreviewRelief(next === 'terrain' ? PM.state.terrain.preview : false);
+    for (const id of PM.REFERENCE_ORDER) setReferenceVisible(id, next === id);
     PM.state.currentMode = next;
     if (PM.layers && PM.layers.refresh) PM.layers.refresh();
     return next;
-  }
-
-  function toggleMode(mode) {
-    setTerrainVisible(mode, !PM.state.layerVisible[mode]);
-    if (PM.layers && PM.layers.refresh) PM.layers.refresh();
   }
 
   // ---- camera helpers ------------------------------------------------------
@@ -226,6 +356,11 @@
       pitch: 0,
       duration: 600,
     });
+  }
+
+  function getBounds() {
+    const b = map.getBounds();
+    return { west: b.getWest(), south: b.getSouth(), east: b.getEast(), north: b.getNorth() };
   }
 
   // ===========================================================================
@@ -274,6 +409,8 @@
         const prop =
           lyr.type === 'raster'
             ? 'raster-opacity'
+            : lyr.type === 'hillshade'
+            ? 'hillshade-exaggeration'
             : lyr.type === 'fill'
             ? 'fill-opacity'
             : lyr.type === 'circle'
@@ -288,10 +425,9 @@
         map.flyTo({ center: lngLat, zoom: zoom != null ? zoom : map.getZoom() });
       },
 
-      getCurrentBounds() {
-        const b = map.getBounds();
-        return { west: b.getWest(), south: b.getSouth(), east: b.getEast(), north: b.getNorth() };
-      },
+      getCurrentBounds: getBounds,
+
+      setTerrain3D: set3D,
 
       enterDrawAreaMode() {
         if (PM.draw) PM.draw.enter();
@@ -306,17 +442,19 @@
   PM.map = {
     instance: null,
     init,
+    addReferenceLayers,
     addTerrainLayers,
-    setTerrainVisible,
-    setTerrainOpacity,
+    refreshTerrainSource,
+    setTerrainHillshade,
+    setHillshadeIntensity,
+    setPreviewRelief,
+    set3D,
+    setReferenceVisible,
+    setReferenceOpacity,
     setOnlineFallback,
     cycleMode,
-    toggleMode,
     resetNorthPitch,
     resetToRegion,
-    getBounds: () => {
-      const b = map.getBounds();
-      return { west: b.getWest(), south: b.getSouth(), east: b.getEast(), north: b.getNorth() };
-    },
+    getBounds,
   };
 })();

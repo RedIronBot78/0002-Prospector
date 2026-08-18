@@ -3,7 +3,8 @@
  * =============================================================================
  * Every channel here has a matching method in preload.js exposed on
  * window.ProspectorAPI. The renderer NEVER touches Node, fs, or sqlite — it
- * only sends these messages.
+ * only sends these messages. Terrain channels accept only a bbox or a dataset
+ * tag; file paths and URLs never cross the bridge inbound.
  * ============================================================================
  */
 'use strict';
@@ -15,17 +16,27 @@ const mbtiles = require('./mbtiles');
 const elevation = require('./elevation');
 const geocoder = require('./geocoder');
 const downloadEngine = require('./download-engine');
+const terrainManager = require('./terrain-manager');
 const log = require('./logger');
 
 function register(getWindow) {
   // ---- providers & regions ------------------------------------------------
   ipcMain.handle('providers:get', () =>
-    // Strip nothing — providers are safe config data the renderer needs.
     config.PROVIDERS.map((p) => ({
       id: p.id,
       name: p.name,
       coverage: p.coverage,
-      tileLayers: p.tileLayers,
+      referenceLayers: p.referenceLayers,
+      terrainPreviewUrlTemplate: p.terrain ? p.terrain.previewUrlTemplate : null,
+      terrainDatasets: p.terrain
+        ? p.terrain.discovery.datasets.map((d) => ({
+            tag: d.tag,
+            label: d.label,
+            shortLabel: d.shortLabel,
+            resolutionM: d.resolutionM,
+            lidarDerived: d.lidarDerived,
+          }))
+        : [],
     }))
   );
 
@@ -44,17 +55,43 @@ function register(getWindow) {
 
   ipcMain.handle('regions:delete', (_e, id) => db.deleteRegion(id));
 
-  // ---- cache stats --------------------------------------------------------
+  // ---- terrain (the primary acquisition path) -----------------------------
+  ipcMain.handle('terrain:discover', async (_e, { providerId, bbox }) => {
+    try {
+      return await terrainManager.discover(providerId || config.PROVIDERS[0].id, bbox);
+    } catch (e) {
+      log.error('[ipc] terrain:discover failed', e);
+      return { bbox, best: null, alternatives: [], message: null, error: e.message };
+    }
+  });
+
+  ipcMain.handle('terrain:acquire', (_e, { datasetTag }) => {
+    try {
+      // Resolves when the whole job finishes; progress flows via events, so
+      // the invoke returns immediately.
+      terrainManager.acquire(datasetTag).catch((e) => log.error('[ipc] terrain acquire error', e));
+      return { started: true };
+    } catch (e) {
+      return { started: false, error: e.message };
+    }
+  });
+
+  ipcMain.handle('terrain:pause', () => (terrainManager.pause(), true));
+  ipcMain.handle('terrain:resume', () => (terrainManager.resume(), true));
+  ipcMain.handle('terrain:cancel', () => (terrainManager.cancel(), true));
+  ipcMain.handle('terrain:status', () => terrainManager.status());
+
+  // ---- reference-layer cache stats ---------------------------------------
   ipcMain.handle('cache:stats', () => {
     const out = [];
     for (const provider of config.PROVIDERS) {
-      for (const layerId of Object.keys(provider.tileLayers)) {
+      for (const layerId of Object.keys(provider.referenceLayers)) {
         const fileName = config.mbtilesName(provider.id, layerId);
         out.push({
           providerId: provider.id,
           layerId,
-          label: provider.tileLayers[layerId].label,
-          format: provider.tileLayers[layerId].format,
+          label: provider.referenceLayers[layerId].label,
+          format: provider.referenceLayers[layerId].format,
           exists: mbtiles.fileExists(fileName),
           tileCount: mbtiles.tileCount(fileName),
           bytes: mbtiles.fileSizeBytes(fileName),
@@ -64,7 +101,7 @@ function register(getWindow) {
     return out;
   });
 
-  // ---- download estimate / control ---------------------------------------
+  // ---- reference-layer download (tile-based) ------------------------------
   ipcMain.handle('download:estimate', (_e, job) => {
     try {
       return downloadEngine.estimate(job);
@@ -76,8 +113,6 @@ function register(getWindow) {
 
   ipcMain.handle('download:start', async (_e, job) => {
     try {
-      // start() resolves when the whole job finishes; we don't await it here so
-      // the renderer call returns immediately and progress flows via events.
       downloadEngine.start(job).catch((e) => log.error('[ipc] download run error', e));
       return { started: true };
     } catch (e) {
@@ -86,20 +121,11 @@ function register(getWindow) {
     }
   });
 
-  ipcMain.handle('download:pause', () => {
-    downloadEngine.pause();
-    return true;
-  });
-  ipcMain.handle('download:resume', () => {
-    downloadEngine.resume();
-    return true;
-  });
-  ipcMain.handle('download:cancel', () => {
-    downloadEngine.cancel();
-    return true;
-  });
+  ipcMain.handle('download:pause', () => (downloadEngine.pause(), true));
+  ipcMain.handle('download:resume', () => (downloadEngine.resume(), true));
+  ipcMain.handle('download:cancel', () => (downloadEngine.cancel(), true));
 
-  // ---- elevation & geocoding (provider-aware, proxied to dodge CSP) -------
+  // ---- elevation & geocoding (proxied to dodge renderer CSP) --------------
   ipcMain.handle('elevation:get', (_e, { providerId, lat, lng }) =>
     elevation.getElevation(providerId || config.PROVIDERS[0].id, lat, lng)
   );
@@ -112,14 +138,16 @@ function register(getWindow) {
   ipcMain.handle('setting:get', (_e, { key, fallback }) => db.getSetting(key, fallback));
   ipcMain.handle('setting:set', (_e, { key, value }) => db.setSetting(key, value));
 
-  // ---- download history ---------------------------------------------------
-  ipcMain.handle('history:get', () => db.getDownloadHistory());
-
-  // ---- forward download engine events to the renderer ---------------------
+  // ---- event forwarding to the renderer -----------------------------------
   const forward = (channel) => (payload) => {
     const win = getWindow();
     if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
   };
+
+  terrainManager.on('progress', forward('terrain:progress'));
+  terrainManager.on('done', forward('terrain:done'));
+  terrainManager.on('error', forward('terrain:error'));
+
   downloadEngine.on('progress', forward('download:progress'));
   downloadEngine.on('state', forward('download:progress'));
   downloadEngine.on('done', (payload) => {
